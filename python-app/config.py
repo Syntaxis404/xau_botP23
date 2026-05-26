@@ -154,6 +154,33 @@ LOT_STEP = 0.01              # Most brokers round to 0.01
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 7b. DYNAMIC RISK ENGINE — confidence-tier position sizing
+# ──────────────────────────────────────────────────────────────────────────────
+# Risk % is no longer a fixed constant. It scales with the confidence score so
+# that only the best setups receive full risk. Weak setups are skipped entirely.
+#
+# Tier   Score        Risk      Description
+# ────────────────────────────────────────────────────────────────────────────
+# EXTREME  ≥ 85      1.00 %    Best setups — all confluence factors aligned
+# HIGH     ≥ 70      0.50 %    Solid setups — sufficient but not optimal
+# MEDIUM   < 70      no trade  Not enough confidence — skip this cycle
+
+DYNAMIC_RISK_EXTREME_SCORE = 85     # score threshold for EXTREME tier
+DYNAMIC_RISK_HIGH_SCORE    = 70     # score threshold for HIGH tier (== MIN_SIGNAL_SCORE)
+
+DYNAMIC_RISK_EXTREME_PCT   = 0.010  # 1.0 % of capital risked per EXTREME setup
+DYNAMIC_RISK_HIGH_PCT      = 0.005  # 0.5 % of capital risked per HIGH setup
+
+# Daily drawdown guard — already losing today → trade smaller
+DYNAMIC_RISK_DRAWDOWN_GUARD_PCT  = 0.02   # daily drawdown > 2 % triggers the guard
+DYNAMIC_RISK_DRAWDOWN_FACTOR     = 0.50   # multiply risk by 0.5 when guard is active
+
+# Volatility guard — elevated ATR → reduce exposure
+DYNAMIC_RISK_HIGH_VOL_ATR_RATIO  = 1.5   # ATR ratio ≥ 1.5 × baseline triggers guard
+DYNAMIC_RISK_HIGH_VOL_FACTOR     = 0.70  # multiply risk by 0.7 in high-vol conditions
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # 8. TRADING SESSIONS (UTC hours)
 # ──────────────────────────────────────────────────────────────────────────────
 # The bot only trades during London and New York sessions, when gold has
@@ -369,6 +396,22 @@ COOLDOWN_VOLATILITY_BASE_MIN   = 45  # Base pause duration for extreme volatilit
 
 # ── Alerts ────────────────────────────────────────────────────────────────────
 COOLDOWN_TELEGRAM_ALERTS = True  # Send Telegram alerts on activate / expire / warning
+
+# ── Condition 6: Extreme ranging / dead market ────────────────────────────────
+COOLDOWN_RANGING_ENABLE     = True   # Block trades in dead/choppy ranging conditions
+COOLDOWN_RANGING_ATR_RATIO  = 0.6    # ATR < 60 % of baseline → extremely dead market
+COOLDOWN_RANGING_DURATION   = 30     # Pause 30 min when extreme ranging is detected
+
+# ── Condition 7: Dead session (Asian illiquid hours for XAU) ─────────────────
+COOLDOWN_DEAD_SESSION_ENABLE   = True
+COOLDOWN_DEAD_SESSION_HOURS    = [0, 1, 2, 3, 4, 5, 6, 7]  # UTC hours to block
+COOLDOWN_DEAD_SESSION_DURATION = 20   # Short pause to skip dead session candles
+
+# ── Condition 8: Duplicate signal guard ──────────────────────────────────────
+# Suppresses the same direction signal if it fired too recently.
+# Does NOT activate a global cooldown — just skips the individual signal.
+COOLDOWN_DUPLICATE_ENABLE  = True
+COOLDOWN_DUPLICATE_MINUTES = 15   # Minimum gap between same-direction signals (minutes)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

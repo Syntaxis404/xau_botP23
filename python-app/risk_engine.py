@@ -178,6 +178,143 @@ def calculate_lot_size(balance: float, entry: float, stop_loss: float) -> dict:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# DYNAMIC RISK ENGINE — confidence-tier position sizing
+# ──────────────────────────────────────────────────────────────────────────────
+
+def get_confidence_tier(score: int) -> str:
+    """
+    Classify a setup score into a confidence tier.
+
+    EXTREME  (≥ 85) — Best setups: all confluence factors aligned.
+    HIGH     (≥ 70) — Solid setup: sufficient but not optimal.
+    MEDIUM   (< 70) — Weak setup: not worth risking capital.
+    """
+    try:
+        from config import DYNAMIC_RISK_EXTREME_SCORE, DYNAMIC_RISK_HIGH_SCORE
+        extreme_thresh = DYNAMIC_RISK_EXTREME_SCORE
+        high_thresh    = DYNAMIC_RISK_HIGH_SCORE
+    except ImportError:
+        extreme_thresh, high_thresh = 85, 70
+
+    if score >= extreme_thresh:
+        return "EXTREME"
+    if score >= high_thresh:
+        return "HIGH"
+    return "MEDIUM"
+
+
+def get_dynamic_risk_pct(
+    score: int,
+    daily_drawdown_pct: float = 0.0,
+    atr_ratio: float = 1.0,
+) -> float | None:
+    """
+    Return the dynamic risk % for a setup, or None when the trade should be skipped.
+
+    Tier decision:
+        EXTREME → base risk = DYNAMIC_RISK_EXTREME_PCT  (1.0 %)
+        HIGH    → base risk = DYNAMIC_RISK_HIGH_PCT     (0.5 %)
+        MEDIUM  → no trade (return None)
+
+    The base risk is then reduced by two optional guards:
+        • Daily drawdown guard  — already losing today
+        • Volatility guard      — ATR ratio is elevated
+
+    Returns:
+        float  — effective risk fraction (e.g. 0.01 = 1 %)
+        None   — MEDIUM tier; skip this cycle
+    """
+    try:
+        from config import (
+            DYNAMIC_RISK_EXTREME_SCORE, DYNAMIC_RISK_HIGH_SCORE,
+            DYNAMIC_RISK_EXTREME_PCT, DYNAMIC_RISK_HIGH_PCT,
+            DYNAMIC_RISK_DRAWDOWN_GUARD_PCT, DYNAMIC_RISK_DRAWDOWN_FACTOR,
+            DYNAMIC_RISK_HIGH_VOL_ATR_RATIO, DYNAMIC_RISK_HIGH_VOL_FACTOR,
+        )
+    except ImportError:
+        return RISK_PER_TRADE_PCT   # fall back to static risk
+
+    if score >= DYNAMIC_RISK_EXTREME_SCORE:
+        base_risk = DYNAMIC_RISK_EXTREME_PCT
+    elif score >= DYNAMIC_RISK_HIGH_SCORE:
+        base_risk = DYNAMIC_RISK_HIGH_PCT
+    else:
+        return None   # MEDIUM tier → skip
+
+    if daily_drawdown_pct > DYNAMIC_RISK_DRAWDOWN_GUARD_PCT:
+        base_risk *= DYNAMIC_RISK_DRAWDOWN_FACTOR
+
+    if atr_ratio >= DYNAMIC_RISK_HIGH_VOL_ATR_RATIO:
+        base_risk *= DYNAMIC_RISK_HIGH_VOL_FACTOR
+
+    return round(base_risk, 4)
+
+
+def calculate_dynamic_lot_size(
+    balance: float,
+    entry: float,
+    stop_loss: float,
+    confidence_score: int,
+    daily_drawdown_pct: float = 0.0,
+    atr_ratio: float = 1.0,
+) -> dict | None:
+    """
+    Calculate lot size using the dynamic risk tier system.
+
+    Returns None when the confidence score is below the HIGH threshold (MEDIUM tier).
+    Otherwise returns the same dict shape as calculate_lot_size() plus:
+        confidence_tier   — "EXTREME" | "HIGH"
+        dynamic_risk_pct  — the effective risk fraction used
+
+    Args:
+        balance:           Current account balance (USD).
+        entry:             Planned entry price.
+        stop_loss:         Planned stop loss price.
+        confidence_score:  Setup score (0-100) from trade_score.py.
+        daily_drawdown_pct: Today's drawdown as a fraction (0.02 = 2 %).
+        atr_ratio:         Current ATR ratio from regime.py (1.0 = baseline).
+    """
+    risk_pct = get_dynamic_risk_pct(
+        score=confidence_score,
+        daily_drawdown_pct=daily_drawdown_pct,
+        atr_ratio=atr_ratio,
+    )
+    if risk_pct is None:
+        return None   # MEDIUM tier → skip trade
+
+    tier        = get_confidence_tier(confidence_score)
+    sl_distance = abs(entry - stop_loss)
+
+    if sl_distance <= 0:
+        return {
+            "lot":              MIN_LOT,
+            "risk_amount":      0.0,
+            "risk_pct":         f"{risk_pct * 100:.2f}%",
+            "sl_distance":      0.0,
+            "loss_per_lot":     0.0,
+            "confidence_tier":  tier,
+            "dynamic_risk_pct": risk_pct,
+        }
+
+    risk_amount  = balance * risk_pct
+    loss_per_lot = sl_distance * PIP_VALUE_PER_LOT
+    raw_lot      = risk_amount / loss_per_lot
+
+    stepped_lot  = (raw_lot // LOT_STEP) * LOT_STEP
+    final_lot    = max(MIN_LOT, min(MAX_LOT, round(stepped_lot, 2)))
+
+    return {
+        "lot":              final_lot,
+        "risk_amount":      round(risk_amount, 2),
+        "risk_pct":         f"{risk_pct * 100:.2f}%",
+        "sl_distance":      round(sl_distance, 2),
+        "loss_per_lot":     round(loss_per_lot, 2),
+        "confidence_tier":  tier,
+        "dynamic_risk_pct": risk_pct,
+    }
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # PROTECTION CHECK — should we be allowed to open a new trade right now?
 # ──────────────────────────────────────────────────────────────────────────────
 

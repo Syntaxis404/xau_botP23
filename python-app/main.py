@@ -128,6 +128,7 @@ from user_profile import (
     get_personalized_sizing,
 )
 from telegram_alerts import high_quality_signal
+from risk_engine import get_confidence_tier, calculate_dynamic_lot_size
 
 
 # ── Score gate — minimum score for a real signal ──────────────────────────────
@@ -383,6 +384,17 @@ def main():
     strategy_manager.save_state(strategy_state)
     cooldown_state = cooldown_manager.load_state()
 
+    # ── 5a-pre. Enhanced cooldown checks ─────────────────────────────────────
+    _atr_ratio_f = float(regime.get("atr_ratio", 1.0))
+    _hour_utc    = datetime.now(timezone.utc).hour
+    cooldown_manager.check_ranging_cooldown(
+        cooldown_state,
+        regime=regime.get("regime", "Unknown"),
+        atr_ratio=_atr_ratio_f,
+    )
+    cooldown_manager.check_dead_session_cooldown(cooldown_state, hour_utc=_hour_utc)
+    cooldown_manager.save_state(cooldown_state)
+
     # ── SL / TP ────────────────────────────────────────────────────────────────
     if raw_signal in ("BUY", "SELL"):
         stop_loss, take_profit = compute_sl_tp(raw_signal, price, atr)
@@ -468,6 +480,46 @@ def main():
         regime=regime.get("regime",     "Unknown"),
         consecutive_losses=0,
     )
+
+    # ── 5e. Confidence tier + dynamic risk ────────────────────────────────────
+    confidence_tier = get_confidence_tier(setup_score["score"])
+    _setup_grade = (
+        "A+" if setup_score["score"] >= 85
+        else "A"  if setup_score["score"] >= 75
+        else "B"
+    )
+    _session_quality = (
+        "Prime"    if 13 <= _hour_utc <= 17
+        else "Normal"  if (8 <= _hour_utc <= 22)
+        else "Off-peak"
+    )
+    _optimizer_active = bool(_APPLIED_PARAMS)
+    _dynamic_lot: dict | None = None
+    if signal in ("BUY", "SELL") and isinstance(stop_loss, float):
+        try:
+            from risk_engine import load_risk_state as _load_rs
+            _rs = _load_rs(capital)
+            _daily_dd_pct = abs(float(_rs.get("daily_pnl", 0.0))) / max(float(_rs.get("starting_balance", capital)), 1)
+            _dynamic_lot = calculate_dynamic_lot_size(
+                balance=capital,
+                entry=price,
+                stop_loss=stop_loss,
+                confidence_score=setup_score["score"],
+                daily_drawdown_pct=_daily_dd_pct,
+                atr_ratio=_atr_ratio_f,
+            )
+        except Exception as _dr_err:
+            print(f"  [DynamicRisk] error: {_dr_err}")
+
+    # ── 5f. Duplicate signal guard ────────────────────────────────────────────
+    _is_duplicate = False
+    if signal in ("BUY", "SELL") and not signal_filtered:
+        _is_duplicate = cooldown_manager.check_duplicate_signal(cooldown_state, signal)
+        if _is_duplicate:
+            print(f"  ⏭  Duplicate {signal} signal suppressed — same direction sent recently")
+            signal_filtered = True
+            filter_reason   = f"Duplicate {signal} signal within {15} min window"
+        cooldown_manager.save_state(cooldown_state)
 
     # ── Confidence & scoring console output ────────────────────────────────────
     _section("CONFIDENCE & SCORING")
@@ -576,6 +628,9 @@ def main():
             warnings=guard["warnings"],
             lot_sizes=lot_sizes,
             outcome=history_outcome,
+            confidence_tier=confidence_tier,
+            setup_grade=_setup_grade,
+            session_quality=_session_quality,
         )
     except Exception as _hist_err:
         print(f"  [signal_history] save error: {_hist_err}")
@@ -616,6 +671,11 @@ def main():
             warnings=guard["warnings"],
             score_components=setup_score.get("components"),
             signal_history_stats=hist_stats,
+            confidence_tier=confidence_tier,
+            setup_grade=_setup_grade,
+            dynamic_lot=_dynamic_lot,
+            session_quality=_session_quality,
+            optimizer_active=_optimizer_active,
         )
         print("  ✅ High-quality signal sent to Telegram")
 

@@ -58,6 +58,14 @@ from config import (
     COOLDOWN_SPREAD_DURATION,
     COOLDOWN_SPREAD_ENABLE,
     MAX_SPREAD_POINTS,
+    COOLDOWN_RANGING_ENABLE,
+    COOLDOWN_RANGING_ATR_RATIO,
+    COOLDOWN_RANGING_DURATION,
+    COOLDOWN_DEAD_SESSION_ENABLE,
+    COOLDOWN_DEAD_SESSION_HOURS,
+    COOLDOWN_DEAD_SESSION_DURATION,
+    COOLDOWN_DUPLICATE_ENABLE,
+    COOLDOWN_DUPLICATE_MINUTES,
 )
 
 
@@ -99,6 +107,10 @@ def _empty_state() -> dict[str, Any]:
 
         # ── Alert deduplication ───────────────────────────────────────────
         "warning_sent":       False,  # Overtrading warning already sent this window
+
+        # ── Duplicate signal guard ────────────────────────────────────────
+        "last_signal_direction": None,   # "BUY" | "SELL" | None
+        "last_signal_at":        None,   # UTC timestamp string
 
         "last_updated":       None,
     }
@@ -577,6 +589,127 @@ def check_spread_cooldown(
             pass
 
 
+def check_ranging_cooldown(
+    state: dict[str, Any],
+    regime: str,
+    atr_ratio: float,
+) -> None:
+    """
+    Block trading in an extremely ranging / dead market.
+
+    Fires only when BOTH conditions are true:
+      • Regime is "Ranging" or "Unknown"
+      • ATR ratio is below COOLDOWN_RANGING_ATR_RATIO (very low volatility)
+
+    This complements check_volatility_cooldown(), which fires on HIGH atr_ratio.
+    Here we guard against the opposite extreme — a dead, directionless market
+    where follow-through is minimal and false signals are common.
+    """
+    if not COOLDOWN_RANGING_ENABLE:
+        return
+    if regime not in ("Ranging", "Unknown"):
+        return
+    if atr_ratio > COOLDOWN_RANGING_ATR_RATIO:
+        return   # ATR not low enough to be "dead ranging"
+
+    if state.get("active"):
+        remaining = _minutes_remaining(state)
+        if COOLDOWN_RANGING_DURATION <= remaining:
+            return   # existing cooldown is already long enough
+
+    reason = (
+        f"Dead ranging market — ATR ratio {atr_ratio:.2f}× "
+        f"(threshold {COOLDOWN_RANGING_ATR_RATIO}×) in {regime} regime"
+    )
+    _activate(
+        state,
+        reason_type="extreme_ranging",
+        reason=reason,
+        duration_minutes=COOLDOWN_RANGING_DURATION,
+    )
+    if COOLDOWN_TELEGRAM_ALERTS:
+        try:
+            from telegram_bot import send_message
+            send_message(
+                f"🔴 Cooldown — Dead Ranging Market\n\n"
+                f"📋 Reason:   {reason}\n"
+                f"⏳ Duration: {COOLDOWN_RANGING_DURATION} min\n\n"
+                f"⏰ {_now_str()}"
+            )
+        except Exception:
+            pass
+
+
+def check_dead_session_cooldown(
+    state: dict[str, Any],
+    hour_utc: int,
+) -> None:
+    """
+    Block trading during illiquid Asian session hours for XAUUSD.
+
+    The bot's main session filter (risk_management.py) already stops trading
+    outside London/NY, but this provides a second layer at the cooldown level
+    and correctly handles edge cases where the session detection is borderline.
+
+    Only fires when NOT already in a cooldown to avoid stacking.
+    """
+    if not COOLDOWN_DEAD_SESSION_ENABLE:
+        return
+    if hour_utc not in COOLDOWN_DEAD_SESSION_HOURS:
+        return
+    if state.get("active"):
+        return   # already cooling down — don't stack
+
+    reason = (
+        f"Dead session — UTC {hour_utc:02d}:xx is outside the active "
+        f"London/NY liquidity window"
+    )
+    _activate(
+        state,
+        reason_type="dead_session",
+        reason=reason,
+        duration_minutes=COOLDOWN_DEAD_SESSION_DURATION,
+    )
+
+
+def check_duplicate_signal(
+    state: dict[str, Any],
+    signal: str,
+) -> bool:
+    """
+    Suppress the same-direction signal if it fired too recently.
+
+    Unlike the other check_* functions, this does NOT activate a global cooldown.
+    It simply returns True (skip) / False (allow) for the individual signal and
+    records the new signal timestamp when allowed.
+
+    Args:
+        state:  Cooldown state dict (modified in place when signal is allowed).
+        signal: "BUY" | "SELL" (any other value is always allowed).
+
+    Returns:
+        True  — duplicate, caller should skip this signal.
+        False — new signal, caller should proceed.
+    """
+    if not COOLDOWN_DUPLICATE_ENABLE or signal not in ("BUY", "SELL"):
+        return False
+
+    last_dir = state.get("last_signal_direction")
+    last_ts  = state.get("last_signal_at")
+
+    if last_dir == signal and last_ts:
+        last_dt = _parse_dt(last_ts)
+        if last_dt:
+            age_min = (datetime.now(timezone.utc) - last_dt).total_seconds() / 60.0
+            if age_min < COOLDOWN_DUPLICATE_MINUTES:
+                return True   # duplicate — suppress
+
+    # Not a duplicate — record this signal
+    state["last_signal_direction"] = signal
+    state["last_signal_at"]        = _now_str()
+    return False
+
+
 def cooldown_telegram_line(state: dict[str, Any]) -> str:
     """
     Return a single-line status string for inclusion in Telegram cycle alerts.
@@ -596,6 +729,8 @@ def cooldown_telegram_line(state: dict[str, Any]) -> str:
         "extreme_volatility": "extreme volatility",
         "fakeout_detected":   "fake breakout",
         "spread_anomaly":     "spread anomaly",
+        "extreme_ranging":    "dead ranging market",
+        "dead_session":       "dead session (illiquid hours)",
     }
     label = labels.get(rtype, rtype)
     return f"🛑 Cooldown:  {label} — {mins:.0f} min remaining"

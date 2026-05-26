@@ -92,6 +92,24 @@ def _lot_table(lot_sizes: dict[str, float], risk_amounts: dict[str, float]) -> s
 
 # ── HIGH QUALITY SIGNAL — rich executive format ───────────────────────────────
 
+def _tier_label(tier: str) -> str:
+    """Emoji + label for confidence tier."""
+    return {
+        "EXTREME": "⭐⭐ EXTREME",
+        "HIGH":    "⭐ HIGH",
+        "MEDIUM":  "🔶 MEDIUM",
+    }.get(tier, tier)
+
+
+def _grade_label(grade: str) -> str:
+    """Emoji + label for setup grade."""
+    return {
+        "A+": "🏆 A+  (Elite setup)",
+        "A":  "✅ A   (Strong setup)",
+        "B":  "🔶 B   (Acceptable)",
+    }.get(grade, grade)
+
+
 def high_quality_signal(
     signal: str,
     price: float,
@@ -117,15 +135,23 @@ def high_quality_signal(
     score_components: dict | None = None,
     signal_history_stats: dict | None = None,
     mode: str = "simulation",
+    # ── New: dynamic risk + operational context ────────────────────────────────
+    confidence_tier: str | None = None,
+    setup_grade: str | None = None,
+    dynamic_lot: dict | None = None,
+    session_quality: str | None = None,
+    optimizer_active: bool = False,
 ) -> None:
     """
     Executive-grade signal alert — sent only for score >= 70 setups.
 
     Format:
       ┌─ Header with direction + score bar
+      ├─ Confidence tier + setup grade + dynamic risk sizing
       ├─ Price levels (Entry / SL / TP / R:R)
       ├─ Sizing table (Conservative / Moderate / Aggressive)
       ├─ Market context (Regime, Session, RSI, ATR, Trend)
+      ├─ Operational flags (session quality, optimizer)
       ├─ Danger warnings (if any)
       ├─ Top 3 score components
       └─ Signal history summary
@@ -137,10 +163,41 @@ def high_quality_signal(
     trend_1h   = "📈 Bullish" if bullish_1h  else "📉 Bearish"
     trend_15m  = "📈 Bullish" if bullish_15m else "📉 Bearish"
 
-    sl_str = f"{sl:.2f}" if sl is not None else "—"
-    tp_str = f"{tp:.2f}" if tp is not None else "—"
+    sl_str  = f"{sl:.2f}" if sl is not None else "—"
+    tp_str  = f"{tp:.2f}" if tp is not None else "—"
     sl_dist = round(abs(price - sl), 2) if sl is not None else 0
     tp_dist = round(abs(tp - price), 2) if tp is not None else 0
+
+    # ── Confidence & dynamic risk block ───────────────────────────────────────
+    confidence_block = ""
+    if confidence_tier:
+        tier_str  = _tier_label(confidence_tier)
+        grade_str = _grade_label(setup_grade) if setup_grade else grade
+        if dynamic_lot:
+            dyn_lot  = dynamic_lot.get("lot", "—")
+            dyn_risk = dynamic_lot.get("risk_pct", "—")
+            dyn_usd  = dynamic_lot.get("risk_amount", "—")
+            confidence_block = (
+                f"\n── Confidence & Risk ─────────\n"
+                f"🎯 Tier:       {tier_str}\n"
+                f"📋 Grade:      {grade_str}\n"
+                f"📦 Dynamic Lot: {dyn_lot} lots  ({dyn_risk} = ${dyn_usd})\n"
+            )
+        else:
+            confidence_block = (
+                f"\n── Confidence & Risk ─────────\n"
+                f"🎯 Tier:       {tier_str}\n"
+                f"📋 Grade:      {grade_str}\n"
+            )
+
+    # ── Operational flags ─────────────────────────────────────────────────────
+    ops_lines = []
+    if session_quality:
+        sq_icon = {"Prime": "🌟", "Normal": "✅", "Off-peak": "⚠️"}.get(session_quality, "📊")
+        ops_lines.append(f"  {sq_icon} Session Quality: {session_quality}")
+    if optimizer_active:
+        ops_lines.append("  ⚙️  Adaptive Params: Active (best_params.json applied)")
+    ops_block = ("\n── Operational ───────────────\n" + "\n".join(ops_lines) + "\n") if ops_lines else ""
 
     # ── Danger block ──────────────────────────────────────────────────────────
     danger_block = ""
@@ -151,7 +208,6 @@ def high_quality_signal(
     # ── Score breakdown (top 3 components) ────────────────────────────────────
     components_block = ""
     if score_components:
-        # Sort by how close to max score (best performing first)
         sorted_comps = sorted(
             score_components.items(),
             key=lambda x: x[1]["score"] / max(x[1]["max"], 1),
@@ -173,10 +229,18 @@ def high_quality_signal(
         hq  = signal_history_stats.get("high_quality", {})
         hq_wr  = hq.get("win_rate", 0)
         hq_tot = hq.get("trades", 0)
+        rolling = signal_history_stats.get("rolling_20", {})
+        roll_str = ""
+        if rolling:
+            roll_str = (
+                f"  Rolling (last 20): WR {rolling.get('win_rate', 0):.1f}%  "
+                f"PF {rolling.get('profit_factor', 0):.2f}\n"
+            )
         history_block = (
             f"\n📈 Signal History:\n"
             f"  Overall: {tot} trades  •  Win rate {wr:.1f}%\n"
             f"  High quality (≥70): {hq_tot} trades  •  {hq_wr:.1f}% win rate\n"
+            f"{roll_str}"
         )
 
     # ── Sizing block ──────────────────────────────────────────────────────────
@@ -191,24 +255,26 @@ def high_quality_signal(
         f"{'═' * 30}\n"
         f"{dir_icon} {signal} XAUUSD  •  {_mode_tag(mode)}\n"
         f"{'═' * 30}\n\n"
-        f"{score_icon} Quality: {score}/100  [{bar}]  ({grade.replace(' Quality', '')})\n\n"
-        f"── Price Levels ──────────────\n"
-        f"💰 Entry:    {price:.2f}\n"
-        f"🛑 Stop Loss: {sl_str}  (−{sl_dist:.2f})\n"
+        f"{score_icon} Quality: {score}/100  [{bar}]  ({grade.replace(' Quality', '')})\n"
+        f"{confidence_block}"
+        f"\n── Price Levels ──────────────\n"
+        f"💰 Entry:      {price:.2f}\n"
+        f"🛑 Stop Loss:  {sl_str}  (−{sl_dist:.2f})\n"
         f"🎯 Take Profit: {tp_str}  (+{tp_dist:.2f})\n"
         f"{rr_icon} R:R Ratio:  1 : {rr_ratio:.2f}\n"
         f"{sizing_block}"
         f"── Market Context ────────────\n"
-        f"🌐 Regime:    {regime}\n"
-        f"🕐 Session:   {session}\n"
+        f"🌐 Regime:     {regime}\n"
+        f"🕐 Session:    {session}\n"
         f"⚡ Volatility: {volatility}\n"
-        f"📊 1H Trend:  {trend_1h}\n"
-        f"📊 15M Trend: {trend_15m}\n"
-        f"📉 RSI (5M):  {rsi_5m:.1f}\n"
-        f"⚡ ATR (1H):  {atr:.2f}\n"
-        f"📈 EMA50:     {ema50_1h:.2f}\n"
-        f"📉 EMA200:    {ema200_1h:.2f}\n"
-        f"🧠 Strategy:  {strategy}\n"
+        f"📊 1H Trend:   {trend_1h}\n"
+        f"📊 15M Trend:  {trend_15m}\n"
+        f"📉 RSI (5M):   {rsi_5m:.1f}\n"
+        f"⚡ ATR (1H):   {atr:.2f}\n"
+        f"📈 EMA50:      {ema50_1h:.2f}\n"
+        f"📉 EMA200:     {ema200_1h:.2f}\n"
+        f"🧠 Strategy:   {strategy}\n"
+        f"{ops_block}"
         f"{danger_block}"
         f"{components_block}"
         f"{history_block}"

@@ -42,6 +42,7 @@ Usage:
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 from datetime import datetime, timezone
@@ -55,7 +56,67 @@ except ImportError:
 os.makedirs(TRADES_DIR, exist_ok=True)
 
 HISTORY_FILE  = os.path.join(TRADES_DIR, "signal_history.json")
+HISTORY_CSV   = os.path.join(TRADES_DIR, "signal_history.csv")
 MAX_ENTRIES   = 500   # rolling buffer — oldest entries dropped beyond this
+
+# CSV column order — all fields written once per signal + updated on close
+_CSV_COLS = [
+    "id", "timestamp", "signal", "strategy",
+    "score", "grade", "confidence_tier", "setup_grade",
+    "session", "session_quality", "regime", "volatility",
+    "entry_price", "sl", "tp", "sl_distance", "tp_distance", "rr_ratio",
+    "danger_level", "outcome", "exit_price", "pnl_usd",
+    "closed_at", "duration_min",
+]
+
+
+# ── CSV helpers ───────────────────────────────────────────────────────────────
+
+def _csv_row(entry: dict) -> dict:
+    """Extract the CSV-relevant fields from a history entry dict."""
+    return {col: entry.get(col, "") for col in _CSV_COLS}
+
+
+def _append_csv(entry: dict) -> None:
+    """
+    Append a single signal entry to the rolling signal_history.csv.
+
+    Uses append mode so the file grows incrementally. If the file does not
+    exist yet, the header row is written first.
+    """
+    try:
+        file_exists = os.path.isfile(HISTORY_CSV)
+        with open(HISTORY_CSV, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=_CSV_COLS, extrasaction="ignore")
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(_csv_row(entry))
+    except Exception as e:
+        print(f"[signal_history] CSV append error: {e}")
+
+
+def _update_csv_row(sig_id: str, updates: dict) -> None:
+    """
+    Rewrite the CSV updating the row matching sig_id with outcome fields.
+
+    This is a full-rewrite of the CSV; used only when a trade closes (infrequent).
+    """
+    if not os.path.isfile(HISTORY_CSV):
+        return
+    try:
+        rows: list[dict] = []
+        with open(HISTORY_CSV, newline="") as f:
+            rows = list(csv.DictReader(f))
+        for row in rows:
+            if row.get("id") == sig_id:
+                row.update({k: updates[k] for k in updates if k in _CSV_COLS})
+                break
+        with open(HISTORY_CSV, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=_CSV_COLS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+    except Exception as e:
+        print(f"[signal_history] CSV update error: {e}")
 
 
 # ── IO helpers ────────────────────────────────────────────────────────────────
@@ -103,6 +164,9 @@ def save_signal(
     warnings: list[str] | None = None,
     lot_sizes: dict[str, float] | None = None,
     outcome: str = "pending",
+    confidence_tier: str | None = None,
+    setup_grade: str | None = None,
+    session_quality: str | None = None,
 ) -> str:
     """
     Save a new signal to history.
@@ -112,34 +176,38 @@ def save_signal(
     """
     sig_id = _make_id()
     entry: dict[str, Any] = {
-        "id":          sig_id,
-        "timestamp":   datetime.now(timezone.utc).isoformat(),
-        "signal":      signal,
-        "strategy":    strategy or "unknown",
-        "score":       int(score),
-        "grade":       grade,
-        "entry_price": round(float(price), 2),
-        "sl":          round(float(sl), 2) if sl is not None else None,
-        "tp":          round(float(tp), 2) if tp is not None else None,
-        "sl_distance": round(float(sl_distance), 2) if sl_distance is not None else None,
-        "tp_distance": round(float(tp_distance), 2) if tp_distance is not None else None,
-        "rr_ratio":    round(float(rr_ratio), 2) if rr_ratio is not None else None,
-        "regime":      regime,
-        "session":     session,
-        "volatility":  volatility,
-        "danger_level": danger_level,
-        "warnings":    warnings or [],
-        "lot_sizes":   lot_sizes or {},
-        "outcome":     outcome,
-        "exit_price":  None,
-        "pnl_usd":     None,
-        "closed_at":   None,
-        "duration_min": None,
+        "id":              sig_id,
+        "timestamp":       datetime.now(timezone.utc).isoformat(),
+        "signal":          signal,
+        "strategy":        strategy or "unknown",
+        "score":           int(score),
+        "grade":           grade,
+        "confidence_tier": confidence_tier or "",
+        "setup_grade":     setup_grade or "",
+        "entry_price":     round(float(price), 2),
+        "sl":              round(float(sl), 2) if sl is not None else None,
+        "tp":              round(float(tp), 2) if tp is not None else None,
+        "sl_distance":     round(float(sl_distance), 2) if sl_distance is not None else None,
+        "tp_distance":     round(float(tp_distance), 2) if tp_distance is not None else None,
+        "rr_ratio":        round(float(rr_ratio), 2) if rr_ratio is not None else None,
+        "regime":          regime,
+        "session":         session,
+        "session_quality": session_quality or "",
+        "volatility":      volatility,
+        "danger_level":    danger_level,
+        "warnings":        warnings or [],
+        "lot_sizes":       lot_sizes or {},
+        "outcome":         outcome,
+        "exit_price":      None,
+        "pnl_usd":         None,
+        "closed_at":       None,
+        "duration_min":    None,
     }
 
     entries = _load()
     entries.append(entry)
     _save(entries)
+    _append_csv(entry)   # also write to rolling CSV
     return sig_id
 
 
@@ -178,6 +246,13 @@ def update_outcome(
                 pass
 
             _save(entries)
+            _update_csv_row(sig_id, {
+                "outcome":      entry["outcome"],
+                "exit_price":   entry["exit_price"] or "",
+                "pnl_usd":      entry["pnl_usd"] or "",
+                "closed_at":    entry.get("closed_at") or "",
+                "duration_min": entry.get("duration_min") or "",
+            })
             return True
     return False
 

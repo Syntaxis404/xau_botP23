@@ -1,0 +1,1 @@
+- [Dynamic Risk + Cooldown improvements](xau-forward-testing-improvements.md) — 6-file feature set: dynamic risk tiers, smarter cooldowns, richer Telegram, CSV tracking, rolling forward stats, overfitting detection.
